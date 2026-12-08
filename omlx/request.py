@@ -231,8 +231,8 @@ class Request:
     requeued_output_tokens: int = 0
     requeue_reported_cached_tokens: int = 0
     requeue_row_state: Optional[Tuple[Any, List[Any], Any]] = None
-    # Token index after the last media placeholder. Embeddings are gone by
-    # then, so the resumed prefix must cover every media token.
+    # Token index the resumed prefix must cover: past the last media placeholder
+    # once the embeddings are gone, or the end of the rows admission released.
     requeue_media_end: int = 0
 
     # Skip the post-completion prefix/SSD cache store for this request.
@@ -266,6 +266,7 @@ class Request:
     vlm_extra_kwargs: Optional[Dict[str, Any]] = (
         None  # Model-specific kwargs (e.g., position_ids)
     )
+    vlm_inputs_embeds_start: int = 0  # Prompt index of vlm_inputs_embeds' first row
     vlm_image_hash: Optional[str] = None  # SHA256 hash of images for prefix cache
     vlm_cache_key_start: int = 0  # Token index where image-specific cache keying starts
     vlm_cache_key_ranges: Optional[List[Tuple[int, str]]] = (

@@ -7838,6 +7838,45 @@ class TestVLMPositionStateClearing:
 
         model.clear_vlm_position_state.assert_called_once()
 
+    def test_cached_vlm_embedding_rows_are_released_before_preflight(
+        self, mock_tokenizer
+    ):
+        """A prefix hit leaves admission holding only the uncached embedding rows."""
+        model = self._make_vlm_model()
+        model._language_model = MagicMock()
+        model._language_model._rope_deltas = None
+        scheduler = Scheduler(model=model, tokenizer=mock_tokenizer)
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.insert.return_value = [42]
+        scheduler._validate_cache = MagicMock(return_value=True)
+        rows_at_preflight = []
+        scheduler._preflight_memory_check = MagicMock(
+            side_effect=lambda r: rows_at_preflight.append(r.vlm_inputs_embeds.shape[1])
+        )
+        request = Request(
+            request_id="vlm-cached-rows",
+            prompt="describe this image",
+            sampling_params=SamplingParams(max_tokens=8),
+            prompt_token_ids=list(range(8)),
+            num_prompt_tokens=8,
+            cached_tokens=5,
+            remaining_tokens=[5, 6, 7],
+            prompt_cache=[],
+        )
+        request.vlm_inputs_embeds = mx.arange(32, dtype=mx.float32).reshape(1, 8, 4)
+        scheduler._prefix_cache_prepared.add(request.request_id)
+        scheduler.waiting.append(request)
+        scheduler.requests[request.request_id] = request
+
+        scheduled, rejected = scheduler._schedule_waiting()
+
+        assert (scheduled, rejected) == ([request], [])
+        assert rows_at_preflight == [3]
+        assert request.requeue_media_end == 5
+        assert model.call_args.kwargs["inputs_embeds"].tolist() == [
+            [[20.0, 21.0, 22.0, 23.0], [24.0, 25.0, 26.0, 27.0]]
+        ]
+
     def test_external_text_prefill_rebinds_mrope_before_every_chunk(
         self, mock_tokenizer
     ):

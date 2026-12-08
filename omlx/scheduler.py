@@ -4652,7 +4652,8 @@ class Scheduler:
             tokens: Full token list to prefill.
             existing_cache: Restored cache from paged SSD (or None).
             vlm_embeds: Optional (inputs_embeds, extra_kwargs, start_offset)
-                tuple for VLM requests.
+                tuple for VLM requests. start_offset is a prompt index, and
+                inputs_embeds starts at request.vlm_inputs_embeds_start.
 
         Returns:
             (prefilled_cache, last_token_list) where last_token_list contains
@@ -4754,8 +4755,9 @@ class Scheduler:
             # stream buffer mid-eval, so that fence can never be satisfied
             # and the driver times the buffer out (#3305). Fresh prefills
             # never hit this: a full-range slice is a no-op in MLX.
+            skip = start_offset - request.vlm_inputs_embeds_start
             with mx.stream(self._stream):
-                embeds_array = embeds_array[:, start_offset:]  # skip cached portion
+                embeds_array = embeds_array[:, skip:]  # skip cached portion
                 if start_offset > 0 and extra_kwargs:
                     extra_kwargs = _advance_vlm_extra(extra_kwargs, start_offset)
             # Force _position_ids path in language model for cached VLM
@@ -14108,14 +14110,13 @@ class Scheduler:
                 )
 
             if _request_count(request, "requeue_media_end") > request.cached_tokens:
-                # Media embeddings are released at the first decode token, so a
-                # requeued suffix that still holds placeholders cannot run again.
+                # Released embedding rows cannot be rebuilt; the prefix must cover them.
                 message = (
-                    "Request was paused under memory pressure and its cached "
-                    "image context was evicted before it could resume"
+                    "Request was interrupted and its cached image context was "
+                    "lost before it could resume"
                 )
                 logger.warning(
-                    "Requeued request %s lost its media prefix (%d cached < %d)",
+                    "Request %s lost its media prefix before resuming (%d cached < %d)",
                     request.request_id,
                     request.cached_tokens,
                     request.requeue_media_end,
@@ -14135,6 +14136,8 @@ class Scheduler:
                     )
                 )
                 continue
+
+            Scheduler._release_cached_vlm_embeds(self, request)
 
             # Pre-flight memory guard: estimate peak memory for this request
             # and reject if it would exceed the hard limit. The check
@@ -16030,10 +16033,9 @@ class Scheduler:
             request._prefill_saved_rope_deltas = None
 
         # Reset scheduling + cache + output state to a clean pre-prefill state
-        # (mirrors _reschedule_running_requests). We deliberately drop
-        # cached_tokens / block_table so the retry does a cold full prefill and
-        # does not re-attach the large cached prefix that produced the same
-        # oversized SDPA span. VLM inputs/embeds are preserved.
+        # (mirrors _reschedule_running_requests). The retry looks the prefix up
+        # again (#4554). VLM embeddings keep the rows admission did not release;
+        # requeue_media_end rejects a retry that needs released rows.
         request.status = RequestStatus.WAITING
         request.batch_uid = None
         request.prompt_cache = None
@@ -16346,6 +16348,29 @@ class Scheduler:
         request._extracted_cache = None
         request._model_cache_config = None
         request.specprefill_indices = None
+
+    def _release_cached_vlm_embeds(self, request: Request) -> None:
+        embeds = request.vlm_inputs_embeds
+        if embeds is None:
+            return
+        hit = request.cached_tokens - request.prefill_resumed_tokens
+        drop = hit - request.vlm_inputs_embeds_start
+        if drop <= embeds.shape[1] - drop:
+            return
+        # A slice view would keep every cached row alive until the first token.
+        with mx.stream(self._stream):
+            kept = mx.contiguous(embeds[:, drop:])
+            mx.eval(kept)
+        request.vlm_inputs_embeds = kept
+        request.vlm_inputs_embeds_start = hit
+        request.requeue_media_end = max(request.requeue_media_end, hit)
+        del embeds
+        Scheduler._clear_cache(self)
+        logger.debug(
+            "Released %d cached VLM embedding rows for %s",
+            drop,
+            request.request_id,
+        )
 
     def _pause_for_prefill_eviction(
         self,

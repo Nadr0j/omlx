@@ -10,10 +10,13 @@ Tests cover:
 - Engine stop safety (close() exception guard)
 """
 
+import asyncio
 import base64
+import gc
 import importlib
 import io
 import json
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -373,6 +376,88 @@ class TestVLMToolForwarding:
             executor.shutdown(wait=False)
 
         assert core.add_request.call_args.kwargs["tools"] == self.tools
+
+
+class TestVLMEmbeddingsHandoff:
+    """Once the core request holds the embeddings, no engine frame may keep them."""
+
+    class _Embeds:
+        pass
+
+    def _process(self, holder):
+        def process_chat_messages(*args):
+            embeds = self._Embeds()
+            holder.append(weakref.ref(embeds))
+            return "prompt", embeds, {}, None, 0, []
+
+        return process_chat_messages
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    async def test_stream_chat_drops_embeddings_after_add_request(self):
+        executor = ThreadPoolExecutor(max_workers=1)
+        refs, alive = [], []
+
+        async def add_request(**kwargs):
+            # The real core adds the request on the MLX executor.
+            await asyncio.get_running_loop().run_in_executor(executor, lambda: None)
+            return "request-1"
+
+        async def stream_outputs(request_id):
+            gc.collect()
+            alive.append(refs[0]() is not None)
+            yield TestVLMToolForwarding._output(streaming=True)
+
+        core = SimpleNamespace(
+            _mlx_executor=executor,
+            add_request=add_request,
+            stream_outputs=stream_outputs,
+            abort_request=AsyncMock(return_value=True),
+        )
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        engine._engine = core
+        try:
+            with patch.object(
+                engine, "_process_chat_messages", side_effect=self._process(refs)
+            ):
+                async for _ in engine.stream_chat([{"role": "user", "content": "x"}]):
+                    pass
+        finally:
+            executor.shutdown(wait=False)
+
+        assert alive == [False]
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    async def test_chat_drops_embeddings_while_waiting(self):
+        executor = ThreadPoolExecutor(max_workers=1)
+        refs, alive = [], []
+
+        async def generate(**kwargs):
+            # Stands in for AsyncEngineCore.generate, which adds the request on
+            # the MLX executor and then clears its own kwargs.
+            await asyncio.get_running_loop().run_in_executor(executor, lambda: None)
+            kwargs.clear()
+            gc.collect()
+            alive.append(refs[0]() is not None)
+            return TestVLMToolForwarding._output()
+
+        core = SimpleNamespace(_mlx_executor=executor, generate=generate)
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        engine._engine = core
+        try:
+            with patch.object(
+                engine, "_process_chat_messages", side_effect=self._process(refs)
+            ):
+                await engine.chat([{"role": "user", "content": "x"}])
+        finally:
+            executor.shutdown(wait=False)
+
+        assert alive == [False]
 
 
 class TestVLMDiffusionLane:

@@ -1265,6 +1265,7 @@ class EngineCore:
             request_id=request_id,
             **kwargs,
         )
+        kwargs.clear()
 
         # Wait for completion using event instead of streaming
         # This avoids the waiting_consumer tracking overhead
@@ -1671,11 +1672,13 @@ class AsyncEngineCore:
         **kwargs,
     ) -> RequestOutput:
         """Generate complete response."""
-        return await self.engine.generate(
+        call = self.engine.generate(
             prompt=prompt,
             sampling_params=sampling_params,
             **kwargs,
         )
+        kwargs.clear()
+        return await call
 
     def get_stats(self) -> Dict[str, Any]:
         """Get engine stats."""
