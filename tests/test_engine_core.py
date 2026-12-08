@@ -14,6 +14,7 @@ Note: Uses pytest-asyncio for async tests.
 
 import asyncio
 import concurrent.futures
+import gc
 import threading
 import time
 import weakref
@@ -1183,6 +1184,50 @@ class TestAsyncEngineCore:
                 result = await engine.abort_request(request_id)
 
                 assert result is True
+
+    @pytest.mark.asyncio
+    async def test_generate_drops_vlm_embeddings_while_waiting(
+        self, mock_model, mock_tokenizer
+    ):
+        """generate() leaves the request as the only holder of its embeddings."""
+
+        class Embeds:
+            pass
+
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+
+            async with AsyncEngineCore(
+                model=mock_model,
+                tokenizer=mock_tokenizer,
+            ) as engine:
+                core = engine.engine
+                core.scheduler.has_requests = lambda: False
+                added = asyncio.Event()
+                add_request = core.add_request
+
+                async def add_and_signal(**kwargs):
+                    request_id = await add_request(**kwargs)
+                    added.set()
+                    return request_id
+
+                core.add_request = add_and_signal
+                embeds = Embeds()
+                ref = weakref.ref(embeds)
+                task = asyncio.create_task(
+                    engine.generate(prompt="Hello", vlm_inputs_embeds=embeds)
+                )
+                del embeds
+                await added.wait()
+
+                (request,) = core.scheduler.requests.values()
+                request.vlm_inputs_embeds = None
+                gc.collect()
+                assert ref() is None
+
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
 
     @pytest.mark.asyncio
     async def test_abort_request_after_close_returns_false(self):

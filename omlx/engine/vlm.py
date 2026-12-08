@@ -5244,7 +5244,7 @@ class VLMBatchedEngine(BaseEngine):
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
 
-        output = await self._engine.generate(
+        call = self._engine.generate(
             prompt=prompt,
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
@@ -5258,6 +5258,8 @@ class VLMBatchedEngine(BaseEngine):
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
+        vlm_inputs_embeds = None
+        output = await call
 
         text = clean_special_tokens(output.output_text)
 
@@ -5387,6 +5389,7 @@ class VLMBatchedEngine(BaseEngine):
             tools=tools,
             **specprefill_kwargs,
         )
+        vlm_inputs_embeds = None
 
         finished_normally = False
         try:
@@ -5508,7 +5511,7 @@ class VLMBatchedEngine(BaseEngine):
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
 
-        return await self.generate(
+        call = self.generate(
             prompt=prompt,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -5525,6 +5528,8 @@ class VLMBatchedEngine(BaseEngine):
             tools=tools,
             **kwargs,
         )
+        vlm_embeds = None
+        return await call
 
     async def preflight_chat(
         self,
@@ -5776,7 +5781,7 @@ class VLMBatchedEngine(BaseEngine):
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
 
-        async for output in self.stream_generate(
+        stream = self.stream_generate(
             prompt=prompt,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -5792,7 +5797,9 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_ranges=image_cache_key_ranges,
             tools=tools,
             **kwargs,
-        ):
+        )
+        vlm_embeds = None
+        async for output in stream:
             yield output
 
     def _is_unlimited_ocr_2(self) -> bool:
