@@ -127,11 +127,11 @@ _BACKFILL_CHECKED_MAX_ENTRIES = 4096
 _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 
 
-# Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
+# Bounded paged-SSD restore (see _drop_superseded_snapshots and
 # _settle_restored_layer). Active for restores of at least 65536 cached
-# tokens; drops each block's superseded top-level ArraysCache snapshot and
-# clears the MLX buffer pool only above 4GiB. The eager per-layer eval always
-# applies (the KV concat would otherwise need 2x its size at the first
+# tokens; drops each block's superseded top-level ArraysCache or rotating
+# snapshot and clears the MLX buffer pool only above 4GiB. The eager per-layer
+# eval always applies (the KV concat would otherwise need 2x its size at the first
 # prefill step); the snapshot drop matters when blocks are materialized on
 # load -- hot-cache promotion on, or blocks served from the hot or
 # pending-write tier.
@@ -3658,7 +3658,7 @@ class BlockAwarePrefixCache(CacheManager):
 
                 if bound_transient:
                     all_block_data.append(list(block_data))
-                    self._drop_superseded_arrays_snapshots(
+                    self._drop_superseded_snapshots(
                         all_block_data, layer_cache_types, snapshot_drop_state
                     )
                     self._flush_restore_pool_if_over(flush_bytes)
@@ -3669,8 +3669,8 @@ class BlockAwarePrefixCache(CacheManager):
 
             if bound_transient and snapshot_drop_state:
                 dropped_count = snapshot_drop_state.get("dropped", 0)
-                # Layouts with no droppable layer (pure KV, rotating-only,
-                # split-GDN) leave the plan at 0; stay quiet for them.
+                # Layouts with no droppable layer (pure KV, split-GDN) leave
+                # the plan at 0; stay quiet for them.
                 (logger.info if dropped_count else logger.debug)(
                     "Bounded restore of %d tokens: dropped %d superseded "
                     "snapshot payloads",
@@ -5050,30 +5050,31 @@ class BlockAwarePrefixCache(CacheManager):
             logger.debug(traceback.format_exc())
             return None
 
-    def _drop_superseded_arrays_snapshots(
+    def _drop_superseded_snapshots(
         self,
         all_block_data: list[list[Any]],
         layer_cache_types: list[str] | None,
         state: dict[str, Any],
     ) -> int:
-        """Release ArraysCache-family snapshots no restore outcome can use.
+        """Release ArraysCache- and rotating-family snapshots no restore can use.
 
         Called after each block is appended during a bounded restore. Every
-        saved block may carry a full recurrent snapshot for each top-level
-        ArraysCache layer (GLM-5.3 KDA: 34 layers x 4.1MiB per block), but
+        saved block may carry a full snapshot for each top-level ArraysCache
+        or rotating layer (GLM-5.3 KDA: 34 layers x 4.1MiB per block; Muse
+        Glimmer 1.5: 39 sliding-window layers x 2MiB), but
         such a layer restores from exactly one block: the last kept block,
         which the walk-back pre-scan never moves before the newest block
         whose non-sliceable layers all carry real state. That gate is
         strictly stronger than the walk-back's own condition (which only
         looks at the last kept block), so the drop cutoff never precedes
         the walk-back target. Once such a block
-        arrives, older blocks' ArraysCache payloads are dead, so they are
+        arrives, older blocks' payloads for those layers are dead, so they are
         replaced with the standard ``(1,)`` placeholder. If anything ever did
         read one, it would reject the hit (re-prefill) rather than restore
         wrong state.
 
         Left alone: CacheList layers (per-member pooling chains need every
-        block), rotating layers, DeepseekV41Cache (restores from the whole
+        block), DeepseekV41Cache (restores from the whole
         chain), and split-GDN layouts (the sidecar endpoint may precede the
         newest embedded snapshot).
 
@@ -5093,9 +5094,9 @@ class BlockAwarePrefixCache(CacheManager):
                     if handler.supports_block_slicing:
                         continue
                     non_sliceable.append(layer_idx)
-                    if (
-                        type_name != "DeepseekV41Cache"
-                        and CacheTypeRegistry.is_arrays_family(type_name)
+                    if type_name != "DeepseekV41Cache" and (
+                        CacheTypeRegistry.is_arrays_family(type_name)
+                        or CacheTypeRegistry.is_rotating_family(type_name)
                     ):
                         droppable.append(layer_idx)
             plan = (tuple(non_sliceable), tuple(droppable))

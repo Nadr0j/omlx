@@ -5304,7 +5304,7 @@ def _assert_same(lazy, bounded):
 
 def _spy_drops(monkeypatch):
     calls: list[int] = []
-    real = getattr(BlockAwarePrefixCache, "_drop_superseded_arrays_snapshots", None)
+    real = getattr(BlockAwarePrefixCache, "_drop_superseded_snapshots", None)
 
     def spy(self, *args, **kwargs):
         dropped = real(self, *args, **kwargs)
@@ -5312,7 +5312,7 @@ def _spy_drops(monkeypatch):
         return dropped
 
     monkeypatch.setattr(
-        BlockAwarePrefixCache, "_drop_superseded_arrays_snapshots", spy, raising=False
+        BlockAwarePrefixCache, "_drop_superseded_snapshots", spy, raising=False
     )
     if real is None:
         # Not present on a checkout without the bounded path: reconstruct never
@@ -5383,11 +5383,10 @@ def _rotating_data(seq_len):
     }
 
 
-def test_bounded_restore_keeps_non_arrays_layers_intact(tmp_path, monkeypatch):
-    """With a non-arrays non-sliceable layer (RotatingKVCache) in the type
-    list, the drop plan must gate on it but never replace its payloads: the
-    bounded restore stays identical to the lazy one and drops stay confined
-    to the arrays layer."""
+def test_bounded_restore_drops_superseded_rotating_snapshots(tmp_path, monkeypatch):
+    """A RotatingKVCache layer restores from the last kept block only, so its
+    older snapshots are dropped like the arrays layer's, and the bounded
+    restore stays identical to the lazy one."""
     types = ["ArraysCache", "KVCache", "RotatingKVCache"]
     cache, ssd = _make_cache(tmp_path / "ssd", num_layers=len(types))
     total = NUM_BLOCKS * BLOCK_SIZE
@@ -5419,9 +5418,8 @@ def test_bounded_restore_keeps_non_arrays_layers_intact(tmp_path, monkeypatch):
     expected_tokens = total - BLOCK_SIZE
     assert lazy_tokens == bounded_tokens == expected_tokens
     _assert_same(lazy, bounded)
-    # One droppable (ArraysCache) layer: blocks 1..2 dropped, same as the
-    # arrays-only case; rotating payloads are never touched.
-    assert sum(drops) == NUM_BLOCKS - 2
+    # Blocks 1..2 dropped for both the arrays and the rotating layer.
+    assert sum(drops) == 2 * (NUM_BLOCKS - 2)
     ssd.close()
 
 
